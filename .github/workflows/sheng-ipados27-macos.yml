@@ -215,10 +215,30 @@ jobs:
           OS_PROFILE: ${{ inputs.os }}
         run: |
           args=(-D device --os "$OS_PROFILE")
-          if [ "$OS_PROFILE" = 27 ] && [ "$INIT_DATA" = true ]; then
+          if [ "$OS_PROFILE" = 27 ] && [ "$INIT_DATA" = true ] && [ ! -f UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/runtime/data.dbr ]; then
             args+=(--init-data)
           fi
           python3 UniXNU/unixnu build kernel prelink payload "${args[@]}"
+
+      - name: Dump build logs and PAC diagnostics on failure
+        if: failure()
+        run: |
+          for f in UniXNU/out/sheng/*/*/logs/*.log; do
+            [ -f "$f" ] || continue
+            echo "===== $f (last 120 lines) ====="
+            tail -n 120 "$f"
+          done
+          bundle="UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/tree/build/adreno-metal-plugin27/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
+          map="UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/tree/build/adreno-metal-plugin27/NativeAdrenoMetal.map"
+          if [ -f "$bundle" ] && [ -f "$map" ]; then
+            err=$(python3 UniXNU/scripts/rust-pac-rewrite.py "$bundle" "$map" libadreno_metal_bridge_pac.a 2>&1 || true)
+            echo "rust-pac-rewrite: $err"
+            lo=$(python3 -c "import re,sys; s=sys.argv[1]; m=re.search(r'\[(0x[0-9a-fA-F]+)\.\.(0x[0-9a-fA-F]+)\)', s); m2=re.search(r'at (0x[0-9a-fA-F]+)', s); print(m.group(1) if m else (hex(int(m2.group(1),16)-0x80) if m2 else ''))" "$err")
+            hi=$(python3 -c "import re,sys; s=sys.argv[1]; m=re.search(r'\[(0x[0-9a-fA-F]+)\.\.(0x[0-9a-fA-F]+)\)', s); m2=re.search(r'at (0x[0-9a-fA-F]+)', s); print(m.group(2) if m else (hex(int(m2.group(1),16)+0x40) if m2 else ''))" "$err")
+            if [ -n "$lo" ] && [ -n "$hi" ]; then
+              /opt/homebrew/opt/llvm/bin/llvm-objdump -d --start-address="$lo" --stop-address="$hi" "$bundle" || true
+            fi
+          fi
 
       - name: Cache generated Data seed
         uses: actions/cache/save@v4
