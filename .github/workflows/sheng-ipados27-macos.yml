@@ -148,6 +148,48 @@ jobs:
           if pac_old not in pac_text:
               raise SystemExit('Expected OUTLINED_FUNCTION_ line missing in rust-pac-rewrite.py')
           pac_path.write_text(pac_text.replace(pac_old, pac_new, 1))
+
+          # 4. Fallback to core drivers/QcomGeniSpi when tree has no local symlink.
+          sd_path = Path('UniXNU/scripts/build-sheng-source-drivers.py')
+          sd_text = sd_path.read_text()
+          sd_old1 = (
+              "    if args.profile is None:\n"
+              "        board = tomllib.loads((device / 'board.toml').read_text())\n"
+              "        core = (device / board['package']['unixnu']).resolve()"
+          )
+          sd_new1 = (
+              "    board = tomllib.loads((device / 'board.toml').read_text())\n"
+              "    core = (device / board['package']['unixnu']).resolve()\n"
+              "    if args.profile is None:"
+          )
+          sd_old2 = (
+              "    components = {\n"
+              "        'ShengUfs': [(device / 'drivers/ShengUfs/NativeUfs.cpp', [\n"
+              "            '-DNATIVE_VERIFIED_BLOCK=1', '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1',\n"
+              "            '-I', str(ROOT / 'kits/VerifiedRoot/include'), '-I', str(ROOT / 'drivers/VirtioMmioBlock')])],\n"
+              "        'ShengHidInput': [(device / 'drivers/ShengHidInput/NativeHidInput.cpp', ['-DNATIVE_HID_SOURCE_API=1'])],\n"
+              "        'ShengInputTransport': [(device / 'package/TouchProbe.cpp', [\n"
+              "            '-I', str(ROOT / 'drivers/QcomGeniSpi'), '-I', str(device / 'drivers/ShengNovatekTouch')]),\n"
+              "            (device / 'package/ButtonProbe.cpp', []),\n"
+              "            (ROOT / 'drivers/QcomGeniSpi/GeniSpi.c', []),"
+          )
+          sd_new2 = (
+              "    geni_spi = ROOT / 'drivers/QcomGeniSpi'\n"
+              "    if not geni_spi.is_dir():\n"
+              "        geni_spi = core / 'drivers/QcomGeniSpi'\n"
+              "    components = {\n"
+              "        'ShengUfs': [(device / 'drivers/ShengUfs/NativeUfs.cpp', [\n"
+              "            '-DNATIVE_VERIFIED_BLOCK=1', '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1',\n"
+              "            '-I', str(ROOT / 'kits/VerifiedRoot/include'), '-I', str(ROOT / 'drivers/VirtioMmioBlock')])],\n"
+              "        'ShengHidInput': [(device / 'drivers/ShengHidInput/NativeHidInput.cpp', ['-DNATIVE_HID_SOURCE_API=1'])],\n"
+              "        'ShengInputTransport': [(device / 'package/TouchProbe.cpp', [\n"
+              "            '-I', str(geni_spi), '-I', str(device / 'drivers/ShengNovatekTouch')]),\n"
+              "            (device / 'package/ButtonProbe.cpp', []),\n"
+              "            (geni_spi / 'GeniSpi.c', []),"
+          )
+          if sd_old1 not in sd_text or sd_old2 not in sd_text:
+              raise SystemExit('Expected QcomGeniSpi lines missing in build-sheng-source-drivers.py')
+          sd_path.write_text(sd_text.replace(sd_old1, sd_new1, 1).replace(sd_old2, sd_new2, 1))
           PY
 
           git clone --filter=blob:none --sparse --no-checkout https://github.com/freebsd/freebsd-src.git device/drivers/Ath12kWifi/deps/freebsd
