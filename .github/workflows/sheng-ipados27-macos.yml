@@ -220,6 +220,60 @@ jobs:
           if ssg_old not in ssg_text:
               raise SystemExit('Expected BootLogDefaults line missing in build-sheng-source-storage.py')
           ssg_path.write_text(ssg_text.replace(ssg_old, ssg_new, 1))
+
+          # 6. Build the final DEVELOPMENT kernel with LTO + -Os so __TEXT_EXEC fits in the iPadOS 27 kernelcache gap.
+          bx_path = Path('UniXNU/scripts/build-xnu-4k-baseline.sh')
+          bx_text = bx_path.read_text()
+          bx_old1 = (
+              "if [ \"$BOOTSTRAP\" != 0 ] && [ \"$BOOTSTRAP\" != 1 ]; then\n"
+              "  echo 'XNU_BOOTSTRAP must be 0 or 1' >&2\n"
+              "  exit 1\n"
+              "fi"
+          )
+          bx_new1 = (
+              "if [ \"$BOOTSTRAP\" != 0 ] && [ \"$BOOTSTRAP\" != 1 ]; then\n"
+              "  echo 'XNU_BOOTSTRAP must be 0 or 1' >&2\n"
+              "  exit 1\n"
+              "fi\n"
+              "XNU_FINAL_LTO=0\n"
+              "if [ \"$BOOTSTRAP\" = 0 ]; then\n"
+              "  XNU_FINAL_LTO=1\n"
+              "  if [ ! -f \"$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.lto-built\" ]; then\n"
+              "    rm -rf \"$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837\"\n"
+              "    mkdir -p \"$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837\"\n"
+              "    touch \"$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.lto-built\"\n"
+              "  fi\n"
+              "fi"
+          )
+          bx_old2 = (
+              "EXTRA_CFLAGS=\"$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS\"\n"
+              "make -C .cache/xnu-work \"${XNU_BUILD_TARGET:-build}\" SDKROOT=\"${XNU_SDKROOT:-iphoneos}\" ARCH_CONFIGS=ARM64 \\\n"
+              "  MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \\\n"
+              "  ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=\"$XNU_ARCH_STRING\" LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY \\\n"
+              "  ARM64_LINK_ADDR=0xfffffff007004000 ARM64_PLKSEG_ADDR=0xfffffff004004000 \\\n"
+              "  DEPLOYMENT_TARGET_FLAGS=\"-miphoneos-version-min=$IOS_VERSION $XNU_TARGET_DEFINE\" \\\n"
+              "  DEPLOYMENT_LINKER_FLAGS=\"-Wl,-ios_version_min,$IOS_VERSION\" \\\n"
+              "  RC_DARWIN_KERNEL_VERSION=\"$XNU_DARWIN\" RC_ProjectSourceVersion=\"$XNU_VERSION\" \\\n"
+              "  BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR=\"${XNU_BUILD_WERROR:-0}\" MAKEJOBS=-j\"${JOBS:-4}\" \\"
+          )
+          bx_new2 = (
+              "EXTRA_CFLAGS=\"$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS\"\n"
+              "LTO_MAKE_ARGS=(BUILD_LTO=0)\n"
+              "if [ \"$XNU_FINAL_LTO\" = 1 ]; then\n"
+              "  LTO_MAKE_ARGS=(BUILD_LTO=1 \"CFLAGS_DEVELOPMENTARM64=-Os\" \"LDFLAGS_KERNEL_LTO=-miphoneos-version-min=$IOS_VERSION -Wl,-mllvm,-inline-threshold=100\")\n"
+              "fi\n"
+              "make -C .cache/xnu-work \"${XNU_BUILD_TARGET:-build}\" SDKROOT=\"${XNU_SDKROOT:-iphoneos}\" ARCH_CONFIGS=ARM64 \\\n"
+              "  MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \\\n"
+              "  ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=\"$XNU_ARCH_STRING\" LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY \\\n"
+              "  ARM64_LINK_ADDR=0xfffffff007004000 ARM64_PLKSEG_ADDR=0xfffffff004004000 \\\n"
+              "  DEPLOYMENT_TARGET_FLAGS=\"-miphoneos-version-min=$IOS_VERSION $XNU_TARGET_DEFINE\" \\\n"
+              "  DEPLOYMENT_LINKER_FLAGS=\"-Wl,-ios_version_min,$IOS_VERSION\" \\\n"
+              "  RC_DARWIN_KERNEL_VERSION=\"$XNU_DARWIN\" RC_ProjectSourceVersion=\"$XNU_VERSION\" \\\n"
+              "  \"${LTO_MAKE_ARGS[@]}\" BOUND_CHECKS=0 BUILD_WERROR=\"${XNU_BUILD_WERROR:-0}\" MAKEJOBS=-j\"${JOBS:-4}\" \\"
+          )
+          if bx_old1 not in bx_text or bx_old2 not in bx_text:
+              raise SystemExit('Expected LTO anchors missing in build-xnu-4k-baseline.sh')
+          bx_path.write_text(bx_text.replace(bx_old1, bx_new1, 1).replace(bx_old2, bx_new2, 1))
           PY
 
           git clone --filter=blob:none --sparse --no-checkout https://github.com/freebsd/freebsd-src.git device/drivers/Ath12kWifi/deps/freebsd
@@ -311,6 +365,11 @@ jobs:
             echo "===== $f (last 120 lines) ====="
             tail -n 120 "$f"
           done
+          kbin="UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+          if [ -f "$kbin" ]; then
+            echo "===== Kernel segment sizes ====="
+            /opt/homebrew/opt/llvm/bin/llvm-size -m "$kbin" || otool -l "$kbin" | grep -E "segname|vmsize|vmaddr" || true
+          fi
           bundle="UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/tree/build/adreno-metal-plugin27/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
           map="UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/tree/build/adreno-metal-plugin27/NativeAdrenoMetal.map"
           if [ -f "$bundle" ] && [ -f "$map" ]; then
