@@ -1,0 +1,243 @@
+name: Build Sheng iPadOS macOS Artifacts
+
+# Minimal macOS-only build workflow for UniXNU-sheng:
+# Runs only the stages that require macOS + Xcode + Apple ld64 + hdiutil
+# (runtime, kernel link + LTO fileset/kpp/prelink, payload.img), skipping EDK2
+# UEFI firmware, package/*.efi, Xiaomi firmware download, and final bootimg
+# assembly (which are built locally on Linux/WSL2).
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile of the images"
+        type: choice
+        options: ["27", "26", "17"]
+        default: "27"
+      init_data:
+        description: "Create a NEW Data seed if no cached seed exists (iPadOS 27 only)"
+        type: boolean
+        default: true
+      data_seed_url:
+        description: "Optional original data.dbr URL for an existing installation; otherwise use the saved cache"
+        type: string
+      data_seed_sha256:
+        description: "Required SHA-256 when data_seed_url is supplied"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sheng-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - name: Checkout UniXNU-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 632d260efe314b07a481d2b73ec5bbce6d7d68ff
+          path: device
+          submodules: recursive
+
+      - name: Checkout UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff
+          path: UniXNU
+          submodules: recursive
+
+      - name: Install build tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup blacktop/tap/ipsw
+          {
+            echo "/opt/homebrew/opt/rustup/bin"
+            echo "$HOME/.cargo/bin"
+            echo "/opt/homebrew/opt/llvm/bin"
+            echo "/opt/homebrew/opt/lld/bin"
+            echo "/opt/homebrew/opt/bison/bin"
+          } >> "$GITHUB_PATH"
+          export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw rustup cargo; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -f "/opt/homebrew/opt/llvm/bin/$t" ] || [ -f "/opt/homebrew/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Validate platform seed secret
+        env:
+          SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID to the 8-hex-digit device chip ID.' >&2
+            exit 1
+          fi
+
+      - name: Apply compatibility fixes for pinned UniXNU + Ath12kWifi freebsd
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # 1. Rebase hunk 1 of sheng-startup-failure-log.patch onto UniXNU 0ae5817.
+          patch_path = Path('device/patches/xnu-12377/sheng-startup-failure-log.patch')
+          text = patch_path.read_text()
+          old_hunk = (
+              '@@ -10118,6 +10118,8 @@\n'
+              ' #else\n'
+              ' \tint data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);\n'
+              ' #endif'
+          )
+          new_hunk = (
+              '@@ -9350,5 +9350,7 @@\n'
+              ' \tboot_progress_stage("Data mount enter");\n'
+              ' \tint data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);'
+          )
+          if old_hunk not in text:
+              raise SystemExit('Expected hunk missing in sheng-startup-failure-log.patch')
+          patch_path.write_text(text.replace(old_hunk, new_hunk, 1))
+
+          # 2. Guard macOS-only symbols when compiling iPadOS kernel profile.
+          kp_path = Path('device/package/KeyboardProbe.cpp')
+          kp_text = kp_path.read_text()
+          kp_target = 'static const char kClamshellLog[] KEYBOARD_CONST = "sheng keyboard: clamshell %s sent to the power manager\\n";'
+          if kp_target not in kp_text:
+              raise SystemExit('Expected kClamshellLog line missing in KeyboardProbe.cpp')
+          kp_path.write_text(kp_text.replace(
+              kp_target,
+              '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n' + kp_target + '\n#endif',
+              1,
+          ))
+
+          ss_path = Path('device/package/ShengSleep.cpp')
+          ss_text = ss_path.read_text()
+          ss_line1 = 'constexpr IOOptionBits kWakeEventSource = 0x1;   // kIOPMWakeEventSource (IOPMPrivate.h)'
+          ss_start = '// The wake sources a sleep can count on:'
+          ss_guard_old = '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\nIOReturn sleepWake('
+          if ss_line1 not in ss_text or ss_start not in ss_text or ss_guard_old not in ss_text:
+              raise SystemExit('Expected target blocks missing in ShengSleep.cpp')
+          ss_text = ss_text.replace(
+              ss_line1,
+              '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n' + ss_line1 + '\n#endif',
+              1,
+          ).replace(
+              ss_start,
+              '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n' + ss_start,
+              1,
+          ).replace(
+              ss_guard_old,
+              'IOReturn sleepWake(',
+              1,
+          )
+          ss_path.write_text(ss_text)
+          PY
+
+          git clone --filter=blob:none --no-checkout https://github.com/freebsd/freebsd-src.git device/drivers/Ath12kWifi/deps/freebsd
+          git -C device/drivers/Ath12kWifi/deps/freebsd checkout 95719d8a895bf8170851e9844d9b4092b1d2b6fe
+
+      - name: Compute seed cache identity
+        id: seed-key
+        env:
+          SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('key=data-seed-v1-' + hashlib.sha256(os.environ['SEED'].encode()).hexdigest()[:16] + '\n')
+          PY
+
+      - name: Restore cached Data seed
+        uses: actions/cache/restore@v4
+        id: data-cache
+        if: inputs.os == '27'
+        with:
+          path: |
+            UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/runtime/data.dbr
+            UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}
+
+      - name: Prepare preserved Data seed
+        if: inputs.os == '27'
+        env:
+          INIT_DATA: ${{ inputs.init_data }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, urllib.request
+          inputs = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())['inputs']
+          path = pathlib.Path('UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/runtime/data.dbr')
+          url, digest = inputs.get('data_seed_url', ''), inputs.get('data_seed_sha256', '').lower()
+          if url:
+              print('::add-mask::' + url)
+              if not url.startswith('https://') or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+                  raise SystemExit('A seed URL requires HTTPS and its SHA-256')
+              with urllib.request.urlopen(url, timeout=120) as source:
+                  data = source.read(64 * 1024 * 1024 + 1)
+              if len(data) > 64 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != digest:
+                  raise SystemExit('Seed size or SHA-256 mismatch')
+              if path.exists() and path.read_bytes() != data:
+                  raise SystemExit('Saved seed differs; preserve and inspect it instead of replacing this installation')
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_bytes(data)
+          if not path.is_file() and os.environ['INIT_DATA'] != 'true':
+              raise SystemExit('No saved seed. Supply the ORIGINAL seed or set init_data=true for a FIRST installation')
+          PY
+
+      - name: Fetch sources, IPSW and proprietary firmware files
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OS_PROFILE: ${{ inputs.os }}
+        run: |
+          case "$OS_PROFILE" in
+            27) defconfig="sheng_ipados27_defconfig" ;;
+            26) defconfig="sheng_ipados26_defconfig" ;;
+            17) defconfig="sheng_defconfig" ;;
+            *) echo "Unsupported OS profile: $OS_PROFILE" >&2; exit 1 ;;
+          esac
+          python3 UniXNU/unixnu defconfig -D device --os "$OS_PROFILE" "$defconfig"
+          python3 UniXNU/unixnu fetch -D device --os "$OS_PROFILE"
+          python3 UniXNU/unixnu ipsw -D device --os "$OS_PROFILE" fetch
+          python3 device/scripts/extract-files.py
+
+      - name: Build macOS-required stages (runtime, kernel, prelink, payload)
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+          INIT_DATA: ${{ inputs.init_data }}
+          OS_PROFILE: ${{ inputs.os }}
+        run: |
+          args=(-D device --os "$OS_PROFILE")
+          if [ "$OS_PROFILE" = 27 ] && [ "$INIT_DATA" = true ]; then
+            args+=(--init-data)
+          fi
+          python3 UniXNU/unixnu build kernel prelink payload "${args[@]}"
+
+      - name: Cache generated Data seed
+        uses: actions/cache/save@v4
+        if: always() && inputs.os == '27' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles('UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/runtime/data.dbr') != ''
+        with:
+          path: |
+            UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/runtime/data.dbr
+            UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-ipados${{ inputs.os }}-macos-outputs
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            UniXNU/out/sheng/*/*/payload/payload.img
+            UniXNU/out/sheng/*/*/payload/payload.json
+            UniXNU/out/sheng/*/*/kernel/kernel.macho
+            UniXNU/out/sheng/*/*/runtime/data.dbr
+            UniXNU/out/sheng/*/*/runtime/inputs.json
