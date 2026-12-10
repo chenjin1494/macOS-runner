@@ -190,6 +190,36 @@ jobs:
           if sd_old1 not in sd_text or sd_old2 not in sd_text:
               raise SystemExit('Expected QcomGeniSpi lines missing in build-sheng-source-drivers.py')
           sd_path.write_text(sd_text.replace(sd_old1, sd_new1, 1).replace(sd_old2, sd_new2, 1))
+
+          # 5. Provide hidden weak defaults for multiline BootLog weak_imports and macOS-only probes on iPadOS 27.
+          ssg_path = Path('UniXNU/scripts/build-sheng-source-storage.py')
+          ssg_text = ssg_path.read_text()
+          ssg_old = "    boot_log_defaults.write_text(weak_defaults(device_source('BootLog.c')))"
+          ssg_new = """    extra_weak_defaults = '''
+          __attribute__((weak, visibility("hidden"))) uint64_t cs_native4k_read_ticks;
+          __attribute__((weak, visibility("hidden"))) uint64_t cs_native4k_hash_ticks;
+          __attribute__((weak, visibility("hidden"))) uint64_t cs_native4k_bytes;
+          __attribute__((weak, visibility("hidden"))) uint64_t cs_native4k_digest_wall[2];
+          __attribute__((weak, visibility("hidden"))) uint64_t cs_native4k_digest_cpu[2];
+          __attribute__((weak, visibility("hidden"))) uint64_t cs_native4k_digest_bytes[2];
+          __attribute__((weak, visibility("hidden"))) uint64_t cs_native4k_chunk_ticks;
+          __attribute__((weak, visibility("hidden"))) uint64_t cs_native4k_record_ticks;
+          __attribute__((weak, visibility("hidden"))) volatile uint32_t native_aes_registered;
+          __attribute__((weak, visibility("hidden"))) volatile uint32_t native_aes_fairplay_key_uses;
+          __attribute__((weak, visibility("hidden"))) volatile uint32_t native_aes_nonce_key_uses;
+          __attribute__((weak, visibility("hidden"))) volatile uint32_t native_aes_unsupported_key;
+          __attribute__((weak, visibility("hidden"))) volatile uint32_t native_aes_last_unsupported_selector;
+          __attribute__((weak, visibility("hidden"))) volatile uint32_t native_vmm_hide_hits;
+          __attribute__((weak, visibility("hidden"))) const unsigned native_legacy_request_layout[6] = {17, 81, 792, 804, 816, 2624};
+          __attribute__((weak, visibility("hidden"))) int iokit_physical_descriptor_close_notify(void *md, void (*handler)(void *), void *context) { (void)md; (void)handler; (void)context; return 5; }
+          __attribute__((weak, visibility("hidden"))) _Bool ml_static_mfree_prepare(unsigned long vaddr, unsigned long size) { (void)vaddr; (void)size; return 0; }
+          __attribute__((weak, visibility("hidden"))) void sheng_ethernet_probe(void) {}
+          __attribute__((weak, visibility("hidden"))) void sheng_software_aes_probe(void) {}
+          '''
+              boot_log_defaults.write_text(weak_defaults(device_source('BootLog.c')) + '\\n' + extra_weak_defaults)"""
+          if ssg_old not in ssg_text:
+              raise SystemExit('Expected BootLogDefaults line missing in build-sheng-source-storage.py')
+          ssg_path.write_text(ssg_text.replace(ssg_old, ssg_new, 1))
           PY
 
           git clone --filter=blob:none --sparse --no-checkout https://github.com/freebsd/freebsd-src.git device/drivers/Ath12kWifi/deps/freebsd
