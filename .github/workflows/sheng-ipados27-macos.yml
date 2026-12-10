@@ -150,8 +150,10 @@ jobs:
           pac_path.write_text(pac_text.replace(pac_old, pac_new, 1))
           PY
 
-          git clone --filter=blob:none --no-checkout https://github.com/freebsd/freebsd-src.git device/drivers/Ath12kWifi/deps/freebsd
+          git clone --filter=blob:none --sparse --no-checkout https://github.com/freebsd/freebsd-src.git device/drivers/Ath12kWifi/deps/freebsd
           git -C device/drivers/Ath12kWifi/deps/freebsd checkout 95719d8a895bf8170851e9844d9b4092b1d2b6fe
+          bash device/drivers/Ath12kWifi/tools/fetch-sources.sh
+          python3 device/drivers/Ath12kWifi/tools/fetch-sources.py --check
 
       - name: Compute seed cache identity
         id: seed-key
