@@ -139,6 +139,15 @@ jobs:
               1,
           )
           ss_path.write_text(ss_text)
+
+          # 3. Allow outlined tail-call br through callee-saved x19..x28 in rust-pac-rewrite.py.
+          pac_path = Path('UniXNU/scripts/rust-pac-rewrite.py')
+          pac_text = pac_path.read_text()
+          pac_old = "        if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 17:"
+          pac_new = "        if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 28:"
+          if pac_old not in pac_text:
+              raise SystemExit('Expected OUTLINED_FUNCTION_ line missing in rust-pac-rewrite.py')
+          pac_path.write_text(pac_text.replace(pac_old, pac_new, 1))
           PY
 
           git clone --filter=blob:none --no-checkout https://github.com/freebsd/freebsd-src.git device/drivers/Ath12kWifi/deps/freebsd
@@ -231,13 +240,28 @@ jobs:
           bundle="UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/tree/build/adreno-metal-plugin27/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
           map="UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/tree/build/adreno-metal-plugin27/NativeAdrenoMetal.map"
           if [ -f "$bundle" ] && [ -f "$map" ]; then
-            err=$(python3 UniXNU/scripts/rust-pac-rewrite.py "$bundle" "$map" libadreno_metal_bridge_pac.a 2>&1 || true)
-            echo "rust-pac-rewrite: $err"
-            lo=$(python3 -c "import re,sys; s=sys.argv[1]; m=re.search(r'\[(0x[0-9a-fA-F]+)\.\.(0x[0-9a-fA-F]+)\)', s); m2=re.search(r'at (0x[0-9a-fA-F]+)', s); print(m.group(1) if m else (hex(int(m2.group(1),16)-0x80) if m2 else ''))" "$err")
-            hi=$(python3 -c "import re,sys; s=sys.argv[1]; m=re.search(r'\[(0x[0-9a-fA-F]+)\.\.(0x[0-9a-fA-F]+)\)', s); m2=re.search(r'at (0x[0-9a-fA-F]+)', s); print(m.group(2) if m else (hex(int(m2.group(1),16)+0x40) if m2 else ''))" "$err")
-            if [ -n "$lo" ] && [ -n "$hi" ]; then
-              /opt/homebrew/opt/llvm/bin/llvm-objdump -d --start-address="$lo" --stop-address="$hi" "$bundle" || true
-            fi
+            python3 - "$bundle" "$map" <<'PY' || true
+          import importlib.util, re, struct, subprocess, sys
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location('rpr', 'UniXNU/scripts/rust-pac-rewrite.py')
+          rpr = importlib.util.module_from_spec(spec); spec.loader.exec_module(rpr)
+          data = Path(sys.argv[1]).read_bytes()
+          files, lo, hi, syms = rpr.parse_link_map(Path(sys.argv[2]).read_text(errors='replace'), 'libadreno_metal_bridge_pac.a')
+          vmaddr, fileoff, text_secs, dice = rpr.parse_macho_text(data)
+          shown = 0
+          for a, sz, idx, name in rpr.iter_rust_code_symbols(syms, files, lo, hi):
+              end = min(a + sz, hi)
+              for pc in range(a, end, 4):
+                  if rpr._pc_in_ranges(pc, dice): continue
+                  w = rpr.read_word(data, pc, vmaddr, fileoff)
+                  if (w & 0xFFFFFC1F) == 0xD61F0000:
+                      reg = (w >> 5) & 31
+                      if reg in (30, 31) or (not rpr.verify_jump_table_br(data, pc, reg, a, end, vmaddr, fileoff, text_secs) and rpr.verify_tail_call_br(data, pc, reg, a, name, vmaddr, fileoff) is None):
+                          print(f'UNCLASSIFIED br x{reg} at {pc:#x} in {name} [{a:#x}..{end:#x})')
+                          subprocess.run(['/opt/homebrew/opt/llvm/bin/llvm-objdump', '-d', f'--start-address={a:#x}', f'--stop-address={end:#x}', sys.argv[1]])
+                          shown += 1
+                          if shown >= 10: raise SystemExit(0)
+          PY
           fi
 
       - name: Cache generated Data seed
